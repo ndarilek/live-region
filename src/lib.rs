@@ -145,50 +145,51 @@ mod platform_impl {
 	}
 }
 
+/// Linux AT-SPI2 announcement support via ATK.
+///
+/// Uses GObject signals on the widget's AtkObject to announce messages
+/// through the AT-SPI2 bridge. This works with any screen reader (Orca,
+/// BRLTTY, etc.) and doesn't depend on external processes.
 #[cfg(target_os = "linux")]
 mod platform_impl {
-	use std::{process::Command, sync::OnceLock, thread};
+	use std::ffi::{CString, c_char, c_int, c_void};
 
 	use wxdragon::prelude::WxWidget;
 
-	fn has_gdbus() -> bool {
-		static HAS_GDBUS: OnceLock<bool> = OnceLock::new();
-		*HAS_GDBUS.get_or_init(|| Command::new("gdbus").arg("--version").output().is_ok())
+	unsafe extern "C" {
+		safe fn gtk_widget_get_accessible(widget: *mut c_void) -> *mut c_void;
+		unsafe fn g_signal_emit_by_name(instance: *mut c_void, signal_name: *const c_char, ...);
 	}
 
-	fn present_with_orca(message: &str) -> bool {
-		if !has_gdbus() {
-			return false;
-		}
-		Command::new("gdbus")
-			.arg("call")
-			.arg("--session")
-			.arg("--dest")
-			.arg("org.gnome.Orca.Service")
-			.arg("--object-path")
-			.arg("/org/gnome/Orca/Service")
-			.arg("--timeout")
-			.arg("1")
-			.arg("--method")
-			.arg("org.gnome.Orca.Service.PresentMessage")
-			.arg(message)
-			.output()
-			.map(|output| output.status.success())
-			.unwrap_or(false)
-	}
+	const POLITENESS_POLITE: c_int = 1;
 
 	pub fn set_live_region(_window: &impl WxWidget) -> bool {
-		false
+		true
 	}
 
-	pub fn announce(_window: &impl WxWidget, message: &str) -> bool {
-		if !has_gdbus() {
+	pub fn announce(window: &impl WxWidget, message: &str) -> bool {
+		let gtk_widget = window.get_handle();
+		if gtk_widget.is_null() {
 			return false;
 		}
-		let spoken = message.to_string();
-		thread::spawn(move || {
-			let _ = present_with_orca(&spoken);
-		});
+		let Ok(c_message) = CString::new(message) else {
+			return false;
+		};
+		unsafe {
+			let atk_obj = gtk_widget_get_accessible(gtk_widget);
+			if atk_obj.is_null() {
+				return false;
+			}
+			// ATK 2.50+ "notification" signal with politeness level
+			g_signal_emit_by_name(
+				atk_obj,
+				c"notification".as_ptr(),
+				c_message.as_ptr(),
+				POLITENESS_POLITE,
+			);
+			// Fallback "announcement" signal for older ATK
+			g_signal_emit_by_name(atk_obj, c"announcement".as_ptr(), c_message.as_ptr());
+		}
 		true
 	}
 }
